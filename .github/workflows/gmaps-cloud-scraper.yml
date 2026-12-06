@@ -68,7 +68,7 @@ jobs:
           retention-days: 7
 
       - name: Auto-import output.csv into Google Sheet (Cleaned_Output)
-        if: ${{ secrets.APPS_SCRIPT_WEBHOOK_URL != '' && secrets.CLOUD_WEBHOOK_SECRET != '' }}
+        continue-on-error: true
         env:
           WEBHOOK_URL: ${{ secrets.APPS_SCRIPT_WEBHOOK_URL }}
           WEBHOOK_SECRET: ${{ secrets.CLOUD_WEBHOOK_SECRET }}
@@ -79,9 +79,13 @@ jobs:
           import csv, json, os, sys, urllib.request
 
           csv_path = os.environ["CSV_PATH"]
-          webhook_url = os.environ["WEBHOOK_URL"].strip()
-          secret = os.environ["WEBHOOK_SECRET"].strip()
+          webhook_url = os.environ.get("WEBHOOK_URL", "").strip()
+          secret = os.environ.get("WEBHOOK_SECRET", "").strip()
           run_id = os.environ["RUN_ID"]
+
+          if not webhook_url or not secret:
+            print("Webhook secrets not set, skipping auto-import (use 1-click Import in Tab 1).")
+            sys.exit(0)
 
           if not os.path.exists(csv_path):
             print("No output.csv generated, skipping webhook upload.")
