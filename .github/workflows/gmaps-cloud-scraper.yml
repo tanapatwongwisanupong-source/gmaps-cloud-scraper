@@ -1,0 +1,139 @@
+name: GMap Cloud Scraper
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: 'Job ID from Apps Script'
+        required: false
+        default: 'manual'
+      job_label:
+        description: 'Human-readable job label'
+        required: false
+        default: 'Cloud Scrape'
+      queries_gz_b64:
+        description: 'Base64-encoded gzip of queries.txt'
+        required: true
+      depth:
+        description: 'Scraper depth (-depth)'
+        required: false
+        default: '20'
+      concurrency:
+        description: 'Concurrency (-c)'
+        required: false
+        default: '4'
+      pages_per_browser:
+        description: 'Pages per browser (-pages-per-browser)'
+        required: false
+        default: '2'
+      exit_inactivity:
+        description: 'Exit on inactivity (-exit-on-inactivity)'
+        required: false
+        default: '3m'
+
+run-name: "${{ inputs.job_label || 'GMap Cloud Scrape' }}"
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Prepare queries.txt
+        env:
+          QUERIES_GZ_B64: ${{ inputs.queries_gz_b64 }}
+        run: |
+          mkdir -p "${{ github.workspace }}/gmapsdata"
+          echo "$QUERIES_GZ_B64" | base64 -d | gunzip > "${{ github.workspace }}/gmapsdata/queries.txt"
+          echo "Total queries: $(wc -l < "${{ github.workspace }}/gmapsdata/queries.txt")"
+
+      - name: Run gosom/google-maps-scraper Docker
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}/gmapsdata:/gmapsdata" \
+            gosom/google-maps-scraper \
+            -input /gmapsdata/queries.txt \
+            -results /gmapsdata/output.csv \
+            -depth "${{ inputs.depth }}" \
+            -c "${{ inputs.concurrency }}" \
+            -pages-per-browser "${{ inputs.pages_per_browser }}" \
+            -exit-on-inactivity "${{ inputs.exit_inactivity }}"
+
+      - name: Upload output.csv Artifact (7 days)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gmaps-results-${{ github.run_id }}
+          path: ${{ github.workspace }}/gmapsdata/output.csv
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Auto-import output.csv into Google Sheet (Cleaned_Output)
+        if: ${{ secrets.APPS_SCRIPT_WEBHOOK_URL != '' && secrets.CLOUD_WEBHOOK_SECRET != '' }}
+        env:
+          WEBHOOK_URL: ${{ secrets.APPS_SCRIPT_WEBHOOK_URL }}
+          WEBHOOK_SECRET: ${{ secrets.CLOUD_WEBHOOK_SECRET }}
+          RUN_ID: ${{ github.run_id }}
+          CSV_PATH: ${{ github.workspace }}/gmapsdata/output.csv
+        run: |
+          python3 - << 'PY'
+          import csv, json, os, sys, urllib.request
+
+          csv_path = os.environ["CSV_PATH"]
+          webhook_url = os.environ["WEBHOOK_URL"].strip()
+          secret = os.environ["WEBHOOK_SECRET"].strip()
+          run_id = os.environ["RUN_ID"]
+
+          if not os.path.exists(csv_path):
+            print("No output.csv generated, skipping webhook upload.")
+            sys.exit(0)
+
+          with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.reader(f))
+
+          if len(rows) < 2:
+            print("output.csv has 0 data rows.")
+            sys.exit(0)
+
+          header = rows[0]
+          data_rows = rows[1:]
+          chunk_size = 500
+          total_added = 0
+          total_dups = 0
+
+          def post_json(payload):
+            req = urllib.request.Request(
+              webhook_url,
+              data=json.dumps(payload).encode("utf-8"),
+              headers={"Content-Type": "application/json"},
+              method="POST"
+            )
+            with urllib.request.urlopen(req, timeout=120) as resp:
+              body = resp.read().decode("utf-8", errors="replace")
+              return json.loads(body)
+
+          for i in range(0, len(data_rows), chunk_size):
+            chunk = [header] + data_rows[i:i + chunk_size]
+            res = post_json({
+              "secret": secret,
+              "action": "upload_chunk",
+              "runId": run_id,
+              "fileName": f"cloud_run_{run_id}.csv",
+              "isFirstChunk": (i == 0),
+              "rows": chunk
+            })
+            if not res.get("success"):
+              raise RuntimeError(f"Chunk upload failed: {res}")
+            total_added += int(res.get("addedCount", 0))
+            total_dups += int(res.get("duplicateCount", 0))
+            print(f"Uploaded chunk {i // chunk_size + 1}: +{res.get('addedCount', 0)} added, {res.get('duplicateCount', 0)} dup")
+
+          post_json({
+            "secret": secret,
+            "action": "mark_complete",
+            "runId": run_id,
+            "addedCount": total_added,
+            "duplicateCount": total_dups,
+            "totalRows": len(data_rows)
+          })
+          print(f"Done! Total added={total_added}, duplicates={total_dups}, totalRows={len(data_rows)}")
+          PY
