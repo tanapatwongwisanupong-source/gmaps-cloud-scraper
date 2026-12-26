@@ -43,11 +43,33 @@ jobs:
           QUERIES_GZ_B64: ${{ inputs.queries_gz_b64 }}
         run: |
           mkdir -p "${{ github.workspace }}/gmapsdata"
-          echo "$QUERIES_GZ_B64" | base64 -d | gunzip > "${{ github.workspace }}/gmapsdata/queries.txt"
-          echo "Total queries: $(wc -l < "${{ github.workspace }}/gmapsdata/queries.txt")"
+          echo "$QUERIES_GZ_B64" | base64 -d | gunzip > "${{ github.workspace }}/gmapsdata/real_queries.txt"
+          REAL_Q=$(grep -c '[^[:space:]]' "${{ github.workspace }}/gmapsdata/real_queries.txt" || true)
+          echo "REAL_Q=$REAL_Q" >> "$GITHUB_ENV"
+          # Prepend 1 ultra-fast zero-result warmup query so scrapemate updates lastActivityAt
+          # within ~4s instead of staying at Go zero-time (0001-01-01) and hitting the 60s
+          # inactivity-timeout bug when initial urban depth=20 queries take >60s.
+          {
+            echo "zzzzzz_gmap_warmup_no_results_999999"
+            cat "${{ github.workspace }}/gmapsdata/real_queries.txt"
+          } > "${{ github.workspace }}/gmapsdata/queries.txt"
+          echo "Total queries: $REAL_Q (+1 warmup canary)"
 
       - name: Run gosom/google-maps-scraper Docker
         run: |
+          count_csv_rows() {
+            python3 - "$1" << 'PY'
+          import csv, os, sys
+          p = sys.argv[1]
+          if not os.path.exists(p):
+            print(0)
+            sys.exit(0)
+          with open(p, "r", encoding="utf-8-sig", newline="") as f:
+            r = list(csv.reader(f))
+          print(max(0, len(r) - 1))
+          PY
+          }
+
           docker run --rm \
             -v "${{ github.workspace }}/gmapsdata:/gmapsdata" \
             gosom/google-maps-scraper \
@@ -57,6 +79,30 @@ jobs:
             -c "${{ inputs.concurrency }}" \
             -pages-per-browser "${{ inputs.pages_per_browser }}" \
             -exit-on-inactivity "${{ inputs.exit_inactivity }}"
+
+          DATA_ROWS=$(count_csv_rows "${{ github.workspace }}/gmapsdata/output.csv")
+          echo "First-pass scraped store rows: $DATA_ROWS (real queries: ${REAL_Q:-0})"
+
+          if [ "$DATA_ROWS" -eq 0 ] && [ "${REAL_Q:-0}" -gt 0 ]; then
+            echo "::warning::First pass yielded 0 store rows for ${REAL_Q} queries — retrying once with depth=10 and exit-on-inactivity=5m"
+            rm -f "${{ github.workspace }}/gmapsdata/output.csv"
+            docker run --rm \
+              -v "${{ github.workspace }}/gmapsdata:/gmapsdata" \
+              gosom/google-maps-scraper \
+              -input /gmapsdata/queries.txt \
+              -results /gmapsdata/output.csv \
+              -depth "10" \
+              -c "${{ inputs.concurrency }}" \
+              -pages-per-browser "${{ inputs.pages_per_browser }}" \
+              -exit-on-inactivity "5m"
+            DATA_ROWS=$(count_csv_rows "${{ github.workspace }}/gmapsdata/output.csv")
+            echo "Retry scraped store rows: $DATA_ROWS"
+          fi
+
+          if [ "$DATA_ROWS" -eq 0 ] && [ "${REAL_Q:-0}" -ge 10 ]; then
+            echo "::error::Scraper produced 0 store rows for ${REAL_Q} queries even after retry."
+            exit 1
+          fi
 
       - name: Upload output.csv Artifact (7 days)
         if: always()
